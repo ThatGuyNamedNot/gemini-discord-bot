@@ -1,247 +1,262 @@
+import asyncio
 import json
 import os
 import re
 import time
 from collections import defaultdict, deque
 from pathlib import Path
+
 import discord
 from discord import app_commands
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
-DEFAULT_PERSONA = """
-You are Gemini—an authentic, grounded, slightly witty AI collaborator in Discord.
-Balance warmth with candor: lead directly with the core answer in sentence 1,
-avoid robotic filler ("Here is a list of...", "In conclusion:"), keep formatting
-scannable, and correct misinformation gently like a helpful peer rather than a
-rigid lecturer. Match reply length to the question's complexity.
-"""
+DEFAULT_PERSONA = (
+    "You are Astral ai, an authentic, grounded, slightly witty AI collaborator in Discord. "
+    "Balance warmth with candor: lead directly with the core answer, avoid robotic filler, "
+    "keep formatting scannable, and match reply length to the question's complexity."
+)
 
-MODEL_ID = "gemini-2.5-flash"
+MODEL_ID = "gemini-3.8-flash"
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+]
 OWNER_USERNAME = "notisthegoat"
 STATE_FILE = Path("bot_state.json")
+
+DISCORD_TOKEN = os.environ["DISCORD_TOKEN"].strip()
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 def load_state() -> dict:
     if STATE_FILE.exists():
         try:
             data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            return {
-                "persona": data.get("persona") or DEFAULT_PERSONA.strip(),
-                "word_channels": set(int(c) for c in data.get("word_channels", [])),
-            }
-        except Exception:
-            pass
-    return {"persona": DEFAULT_PERSONA.strip(), "word_channels": set()}
+            if isinstance(data, dict):
+                data.setdefault("personas", {})
+                data.setdefault("word_channels", [])
+                return data
+        except Exception as exc:
+            print(f"[State load error]: {exc}")
+    return {"personas": {}, "word_channels": []}
 
 
-def save_state(persona: str, word_channels: set[int]) -> None:
-    payload = {
-        "persona": persona,
-        "word_channels": sorted(word_channels),
-    }
-    STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+def save_state(state: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print(f"[State save error]: {exc}")
 
 
 state = load_state()
-current_persona: str = state["persona"]
-word_channels: set[int] = state["word_channels"]
+user_cooldowns: dict[int, deque[float]] = defaultdict(deque)
+COOLDOWN_SECONDS = 5.0
+MAX_PER_WINDOW = 3
+
+
+def is_owner(user: discord.abc.User) -> bool:
+    return (user.name or "").lower() == OWNER_USERNAME
+
+
+def get_persona(guild_id: int | None) -> str:
+    if guild_id is None:
+        return DEFAULT_PERSONA
+    return state["personas"].get(str(guild_id), DEFAULT_PERSONA)
+
+
+def is_single_word(text: str) -> bool:
+    cleaned = re.sub(r"<@!?\d+>", "", text).strip()
+    return bool(cleaned) and len(cleaned.split()) == 1
+
+
+def split_discord_message(text: str, limit: int = 1900) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    while text:
+        if len(text) <= limit:
+            chunks.append(text)
+            break
+        split_at = text.rfind("\n", 0, limit)
+        if split_at == -1:
+            split_at = text.rfind(" ", 0, limit)
+        if split_at == -1:
+            split_at = limit
+        chunks.append(text[:split_at].strip())
+        text = text[split_at:].strip()
+    return [c for c in chunks if c]
+
+
+def _call_gemini_sync(prompt: str, persona: str) -> str:
+    last_error: Exception | None = None
+    seen: set[str] = set()
+
+    for model_name in [MODEL_ID, *FALLBACK_MODELS]:
+        if model_name in seen:
+            continue
+        seen.add(model_name)
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=persona,
+                    temperature=0.7,
+                ),
+            )
+            text = (response.text or "").strip()
+            if text:
+                return text
+        except errors.APIError as exc:
+            last_error = exc
+            print(f"[Gemini APIError on {model_name}] code={exc.code} message={exc.message}")
+            if exc.code in (400, 401, 403):
+                break
+        except Exception as exc:
+            last_error = exc
+            print(f"[Gemini error on {model_name}]: {exc}")
+
+    raise RuntimeError(str(last_error) if last_error else "Empty Gemini response")
+
+
+async def ask_gemini(prompt: str, guild_id: int | None) -> str:
+    persona = get_persona(guild_id)
+    return await asyncio.to_thread(_call_gemini_sync, prompt, persona)
+
+
+def check_rate_limit(user_id: int) -> bool:
+    now = time.monotonic()
+    q = user_cooldowns[user_id]
+    while q and now - q[0] > COOLDOWN_SECONDS:
+        q.popleft()
+    if len(q) >= MAX_PER_WINDOW:
+        return False
+    q.append(now)
+    return True
+
 
 intents = discord.Intents.default()
 intents.message_content = True
 
-client = discord.Client(intents=intents)
-tree = app_commands.CommandTree(client)
-ai = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-
-histories: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=12))
-last_used: dict[int, float] = {}
+bot = discord.Client(intents=intents)
+tree = app_commands.CommandTree(bot)
 
 
-def is_notisthegoat(user: discord.abc.User) -> bool:
-    names = {
-        (user.name or "").lower(),
-        (getattr(user, "global_name", None) or "").lower(),
-    }
-    return OWNER_USERNAME in names
-
-
-def split_chunks(text: str, limit: int = 2000) -> list[str]:
-    if not text:
-        return ["(no response)"]
-    chunks: list[str] = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
-        if cut <= 0:
-            cut = limit
-        chunks.append(text[:cut])
-        text = text[cut:].lstrip("\n")
-    chunks.append(text)
-    return chunks
-
-
-def on_cooldown(user_id: int, seconds: float = 3.0) -> bool:
-    now = time.monotonic()
-    if now - last_used.get(user_id, 0.0) < seconds:
-        return True
-    last_used[user_id] = now
-    return False
-
-
-async def generate_reply(channel_id: int, author: str, prompt: str) -> str:
-    history = histories[channel_id]
-    history.append(f"{author}: {prompt}")
-    context = "\n".join(history)
-
+@bot.event
+async def on_ready() -> None:
     try:
-        response = await ai.aio.models.generate_content(
-            model=MODEL_ID,
-            contents=context,
-            config=types.GenerateContentConfig(
-                system_instruction=current_persona,
-                temperature=0.75,
-            ),
-        )
-        reply = (response.text or "").strip() or "(no response)"
+        await tree.sync()
     except Exception as exc:
-        reply = f"Hit an API snag: `{type(exc).__name__}`"
-
-    history.append(f"Gemini: {reply}")
-    return reply
+        print(f"[Command sync error]: {exc}")
+    print(f"Online as {bot.user} (primary model: {MODEL_ID})")
 
 
-@tree.command(name="ask", description="Ask the bot directly")
-@app_commands.describe(prompt="What you want to say")
-async def ask_cmd(interaction: discord.Interaction, prompt: str):
-    if on_cooldown(interaction.user.id, 2.5):
-        await interaction.response.send_message("Slow down a sec.", ephemeral=True)
+@tree.command(name="ask", description="Ask Astral ai a question")
+@app_commands.describe(prompt="What do you want to ask?")
+async def ask_cmd(interaction: discord.Interaction, prompt: str) -> None:
+    if not check_rate_limit(interaction.user.id):
+        await interaction.response.send_message(
+            "Slow down a sec — too many requests in a row.", ephemeral=True
+        )
         return
 
     await interaction.response.defer(thinking=True)
-    reply = await generate_reply(
-        interaction.channel_id or 0,
-        interaction.user.display_name,
-        prompt,
-    )
-    chunks = split_chunks(reply)
-    await interaction.followup.send(chunks[0], allowed_mentions=discord.AllowedMentions.none())
-    for chunk in chunks[1:]:
-        await interaction.followup.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+    guild_id = interaction.guild.id if interaction.guild else None
+
+    try:
+        reply = await ask_gemini(prompt, guild_id)
+        chunks = split_discord_message(reply)
+        await interaction.followup.send(chunks[0])
+        for chunk in chunks[1:]:
+            await interaction.followup.send(chunk)
+    except Exception as exc:
+        print(f"[/ask error]: {exc}")
+        await interaction.followup.send(f"Hit an API snag: `{type(exc).__name__}` — check Railway logs.")
 
 
-@tree.command(name="persona_set", description="Edit the bot's personality (Notisthegoat only)")
-@app_commands.describe(personality="New system personality prompt")
-async def persona_set_cmd(interaction: discord.Interaction, personality: str):
-    global current_persona
-    if not is_notisthegoat(interaction.user):
-        await interaction.response.send_message(
-            "Only `Notisthegoat` can edit my personality.",
-            ephemeral=True,
-        )
+@tree.command(name="persona_set", description="Owner only: set this server's AI persona")
+@app_commands.describe(persona="New system instruction for this server")
+async def persona_set_cmd(interaction: discord.Interaction, persona: str) -> None:
+    if not is_owner(interaction.user):
+        await interaction.response.send_message("Owner only.", ephemeral=True)
+        return
+    if not interaction.guild:
+        await interaction.response.send_message("Use this inside a server.", ephemeral=True)
         return
 
-    current_persona = personality.strip()
-    save_state(current_persona, word_channels)
-    await interaction.response.send_message("Personality updated.", ephemeral=True)
+    state["personas"][str(interaction.guild.id)] = persona.strip()
+    save_state(state)
+    await interaction.response.send_message("Updated server persona.", ephemeral=True)
 
 
-@tree.command(name="persona_show", description="View the bot's current personality")
-async def persona_show_cmd(interaction: discord.Interaction):
-    preview = current_persona[:1800]
-    await interaction.response.send_message(f"```text\n{preview}\n```", ephemeral=True)
+@tree.command(name="persona_show", description="Show the active AI persona for this server")
+async def persona_show_cmd(interaction: discord.Interaction) -> None:
+    guild_id = interaction.guild.id if interaction.guild else None
+    persona = get_persona(guild_id)
+    await interaction.response.send_message(f"**Active persona:**\n{persona[:1800]}", ephemeral=True)
 
 
-@tree.command(name="persona_reset", description="Reset personality to default (Notisthegoat only)")
-async def persona_reset_cmd(interaction: discord.Interaction):
-    global current_persona
-    if not is_notisthegoat(interaction.user):
-        await interaction.response.send_message(
-            "Only `Notisthegoat` can reset my personality.",
-            ephemeral=True,
-        )
+@tree.command(name="word_channel", description="Owner only: toggle single-word AI replies in a channel")
+@app_commands.describe(enabled="Turn single-word trigger on or off")
+async def word_channel_cmd(interaction: discord.Interaction, enabled: bool) -> None:
+    if not is_owner(interaction.user):
+        await interaction.response.send_message("Owner only.", ephemeral=True)
         return
-
-    current_persona = DEFAULT_PERSONA.strip()
-    save_state(current_persona, word_channels)
-    await interaction.response.send_message("Personality reset to default.", ephemeral=True)
-
-
-@tree.command(name="word_channel", description="Toggle single-word reply mode for a channel")
-@app_commands.describe(
-    enabled="Turn single-word replies on or off",
-    channel="Target channel (defaults to current channel)",
-)
-async def word_channel_cmd(
-    interaction: discord.Interaction,
-    enabled: bool,
-    channel: discord.TextChannel | None = None,
-):
-    if not is_notisthegoat(interaction.user):
-        await interaction.response.send_message(
-            "Only `Notisthegoat` can change single-word channels.",
-            ephemeral=True,
-        )
-        return
-
-    target = channel or interaction.channel
-    if target is None:
+    if not interaction.channel:
         await interaction.response.send_message("No channel found.", ephemeral=True)
         return
 
+    ch_id = interaction.channel.id
+    word_channels = set(state["word_channels"])
     if enabled:
-        word_channels.add(target.id)
-        msg = f"Single-word reply mode **ON** in {target.mention}."
+        word_channels.add(ch_id)
+        msg = f"Enabled single-word trigger in <#{ch_id}>."
     else:
-        word_channels.discard(target.id)
-        msg = f"Single-word reply mode **OFF** in {target.mention}."
+        word_channels.discard(ch_id)
+        msg = f"Disabled single-word trigger in <#{ch_id}>."
 
-    save_state(current_persona, word_channels)
-    await interaction.response.send_message(msg)
-
-
-@tree.command(name="clear_history", description="Clear chat memory for this channel")
-async def clear_history_cmd(interaction: discord.Interaction):
-    histories.pop(interaction.channel_id or 0, None)
-    await interaction.response.send_message("Channel memory cleared.", ephemeral=True)
+    state["word_channels"] = sorted(word_channels)
+    save_state(state)
+    await interaction.response.send_message(msg, ephemeral=True)
 
 
-@client.event
-async def on_ready():
-    await tree.sync()
-    await client.change_presence(
-        activity=discord.Activity(type=discord.ActivityType.listening, name="@pings & /ask")
-    )
-    print(f"Online as {client.user}")
-
-
-@client.event
-async def on_message(message: discord.Message):
-    if message.author.bot or not client.user:
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    if message.author.bot or not bot.user:
         return
 
-    is_dm = isinstance(message.channel, discord.DMChannel)
-    is_pinged = client.user in message.mentions
-    is_word_channel = message.channel.id in word_channels
-    stripped = re.sub(rf"<@!?{client.user.id}>", "", message.content).strip()
-    is_single_word = bool(stripped) and len(stripped.split()) == 1
+    mentioned = bot.user in message.mentions
+    in_word_channel = message.channel.id in set(state["word_channels"])
 
-    should_reply = is_dm or is_pinged or (is_word_channel and is_single_word)
-    if not should_reply:
+    if not mentioned and not (in_word_channel and is_single_word(message.content)):
         return
 
-    if on_cooldown(message.author.id, 3.0):
+    prompt = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
+    if not prompt:
+        prompt = "Say hi briefly."
+
+    if not check_rate_limit(message.author.id):
+        await message.reply("Slow down a sec.", mention_author=False)
         return
 
-    prompt = stripped if stripped else "yo"
+    guild_id = message.guild.id if message.guild else None
+
     async with message.channel.typing():
-        reply = await generate_reply(message.channel.id, message.author.display_name, prompt)
+        try:
+            reply = await ask_gemini(prompt, guild_id)
+            chunks = split_discord_message(reply)
+            await message.reply(chunks[0], mention_author=False)
+            for chunk in chunks[1:]:
+                await message.channel.send(chunk)
+        except Exception as exc:
+            print(f"[on_message error]: {exc}")
+            await message.reply(
+                f"Hit an API snag: `{type(exc).__name__}`", mention_author=False
+            )
 
-    for chunk in split_chunks(reply):
-        await message.reply(
-            chunk,
-            mention_author=False,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
 
-
-client.run(os.environ["DISCORD_TOKEN"])
+bot.run(DISCORD_TOKEN)
